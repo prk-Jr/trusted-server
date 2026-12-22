@@ -1452,6 +1452,24 @@ test('workflows build, sign and publish exactly the release assets and restrict 
     'Build and generate the build inventory in a clean environment'
   )
   assert.match(clean, /^env -i PATH="\$PATH" /m)
+  // macOS builds run from fixed paths so a verifier can reproduce the bytes,
+  // and the upload must read the assets from that same root.
+  const root = runBlock(build, 'Choose the build root')
+  for (const path of ['source', 'cargo-home', 'rustup', 'temp'])
+    assert.ok(
+      root.includes(`root=/private/tmp/ts-release`) &&
+        root.includes(`"$root/${path}"`),
+      `should build macOS targets under /private/tmp/ts-release/${path}`
+    )
+  assert.ok(
+    actualBuild.includes(
+      '        working-directory: ${{ steps.root.outputs.dir }}\n'
+    ) &&
+      actualBuild.includes(
+        '          path: ${{ steps.root.outputs.dir }}/release-assets/*\n'
+      ),
+    'should build in and upload from the chosen root'
+  )
   assert.deepEqual(
     // Any assignment, quoted or not.
     [...clean.matchAll(/(?:^|\s)(\w+)=/gm)].map((match) => match[1]),
