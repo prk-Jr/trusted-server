@@ -1,0 +1,227 @@
+name: Axum image rehearsal
+# Fork-only rehearsal of release.yml's axum-image-build and axum-image jobs,
+# generated from release.yml with only the tag and the release gating changed.
+# A verify job on each architecture checks the signed multi-platform digest
+# with the guide's command and runs it natively.
+# Not for upstream: the signer here is this file, not release.yml.
+on:
+  push:
+    branches: [axum-rehearsal-multiarch]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: axum-rehearsal-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  axum-image-build:
+    name: Build the Axum image for ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Build and push the platform image by digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: axum-rehearsal-${{ github.run_id }}-${{ github.run_attempt }}
+          SOURCE_COMMIT: ${{ github.sha }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/trusted-server-axum-image"
+          case "$PLATFORM" in
+            linux/amd64 | linux/arm64) ;;
+            *) echo "Unexpected platform $PLATFORM" >&2; exit 1 ;;
+          esac
+          test "$(uname -m)" = "$([[ "$PLATFORM" == linux/amd64 ]] && echo x86_64 || echo aarch64)"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          # Pushing by digest needs a BuildKit container builder; the default
+          # docker driver cannot. Pin its BuildKit image like the base images.
+          docker buildx create --name release-image --driver docker-container \
+            --driver-opt image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c \
+            --use
+          docker buildx build \
+            --file Dockerfile \
+            --platform "$PLATFORM" \
+            --provenance=false --sbom=false \
+            --build-arg "TRUSTED_SERVER__GIT_VERSION=$SOURCE_COMMIT" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$SOURCE_COMMIT" \
+            --label "org.opencontainers.image.version=$RELEASE_TAG" \
+            --label "org.opencontainers.image.description=Trusted Server on Axum $RELEASE_TAG (development status)" \
+            --output "type=image,name=$image,push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true" \
+            --metadata-file "$RUNNER_TEMP/image.json" .
+          digest="$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/image.json")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          mkdir "$RUNNER_TEMP/digest"
+          printf '%s\n' "$digest" > "$RUNNER_TEMP/digest/${PLATFORM//\//-}"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: axum-image-digest-${{ matrix.runner }}
+          path: ${{ runner.temp }}/digest/*
+          if-no-files-found: error
+          retention-days: 7
+  # Puts both platform images under the release tag as one multi-platform
+  # image and attests its digest with GitHub build provenance. If a push or
+  # attestation fails, delete the package version before re-running; see the
+  # maintainer checklist.
+  axum-image:
+    needs: axum-image-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      name: ${{ steps.image.outputs.name }}
+      digest: ${{ steps.image.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: axum-image-digest-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/digests
+      - name: Combine the platform images under the release tag
+        id: image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: axum-rehearsal-${{ github.run_id }}-${{ github.run_attempt }}
+          SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/trusted-server-axum-image"
+          digests="$RUNNER_TEMP/digests"
+          shopt -s dotglob nullglob
+          entries=("$digests"/*)
+          (( ${#entries[@]} == 2 )) || { echo 'Expected exactly two platform digests' >&2; exit 1; }
+          amd64="$(cat "$digests/linux-amd64")"
+          arm64="$(cat "$digests/linux-arm64")"
+          [[ "$amd64" =~ ^sha256:[0-9a-f]{64}$ && "$arm64" =~ ^sha256:[0-9a-f]{64}$ && "$amd64" != "$arm64" ]]
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          # GHCR tags are mutable; refuse to replace one at publish time. Only
+          # the registry's not-found answer counts as absent.
+          if lookup="$(docker buildx imagetools inspect "$image:$RELEASE_TAG" 2>&1)"; then
+            echo "Refusing to overwrite $image:$RELEASE_TAG" >&2
+            exit 1
+          elif ! grep -qF -- "$image:$RELEASE_TAG: not found" <<< "$lookup"; then
+            echo "Cannot check whether $image:$RELEASE_TAG exists: $lookup" >&2
+            exit 1
+          fi
+          # GHCR links the package to the repository and shows its description
+          # from these index annotations.
+          docker buildx imagetools create \
+            --annotation "index:org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --annotation "index:org.opencontainers.image.revision=$SOURCE_COMMIT" \
+            --annotation "index:org.opencontainers.image.version=$RELEASE_TAG" \
+            --annotation "index:org.opencontainers.image.description=Trusted Server on Axum $RELEASE_TAG (development status)" \
+            --tag "$image:$RELEASE_TAG" \
+            "$image@$amd64" "$image@$arm64"
+          digest="$(docker buildx imagetools inspect "$image:$RELEASE_TAG" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          # The tag must name an OCI index of exactly the two platform images
+          # built above, carrying the annotations GHCR reads.
+          docker buildx imagetools inspect "$image@$digest" --raw > "$RUNNER_TEMP/index.json"
+          jq -e --arg amd64 "$amd64" --arg arm64 "$arm64" \
+            --arg source "https://github.com/$GITHUB_REPOSITORY" --arg revision "$SOURCE_COMMIT" '
+            .mediaType == "application/vnd.oci.image.index.v1+json"
+            and .annotations["org.opencontainers.image.source"] == $source
+            and .annotations["org.opencontainers.image.revision"] == $revision
+            and ([.manifests[] | {platform: "\(.platform.os)/\(.platform.architecture)", digest}] | sort_by(.platform)
+              == [{platform: "linux/amd64", digest: $amd64}, {platform: "linux/arm64", digest: $arm64}])
+          ' "$RUNNER_TEMP/index.json" > /dev/null
+          echo "name=$image" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Attest the image's build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+          # A storage record needs artifact-metadata: write, which this job does
+          # not hold; without this the action warns on every release.
+          create-storage-record: false
+
+  verify:
+    needs: axum-image
+    name: Verify and run on ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            architecture: amd64
+          - runner: ubuntu-24.04-arm
+            architecture: arm64
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      COMMIT: ${{ github.sha }}
+      SOURCE_REF: ${{ github.ref }}
+      IMAGE: ${{ needs.axum-image.outputs.name }}
+      DIGEST: ${{ needs.axum-image.outputs.digest }}
+      ARCHITECTURE: ${{ matrix.architecture }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Log in to read the package
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Verify the image as the guide does
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          gh attestation verify "oci://$IMAGE@$DIGEST" --repo "$REPO" \
+            --source-ref "$SOURCE_REF" --source-digest "$COMMIT" --signer-digest "$COMMIT" \
+            --deny-self-hosted-runners --predicate-type https://slsa.dev/provenance/v1 \
+            --signer-workflow "$REPO/.github/workflows/axum-rehearsal.yml"
+          echo "### Verified \`$IMAGE@$DIGEST\` on $ARCHITECTURE" >> "$GITHUB_STEP_SUMMARY"
+      - name: Controls that must be refused
+        run: |
+          set -uo pipefail
+          refused() {
+            local label=$1; shift
+            if gh attestation verify "oci://$IMAGE@$DIGEST" --repo "$REPO" \
+              --deny-self-hosted-runners --predicate-type https://slsa.dev/provenance/v1 "$@" >/dev/null 2>&1; then
+              echo "::error::$label was accepted"
+              return 1
+            fi
+            echo "- refused: $label" >> "$GITHUB_STEP_SUMMARY"
+          }
+          status=0
+          refused 'the release.yml signer' --signer-workflow "$REPO/.github/workflows/release.yml" || status=1
+          refused 'another source commit' --signer-workflow "$REPO/.github/workflows/axum-rehearsal.yml" \
+            --source-digest 0000000000000000000000000000000000000000 || status=1
+          exit "$status"
+      - name: Pull the digest and check the host platform was chosen
+        run: |
+          set -euo pipefail
+          docker pull "$IMAGE@$DIGEST"
+          test "$(docker image inspect "$IMAGE@$DIGEST" --format '{{.Os}}/{{.Architecture}}')" = "linux/$ARCHITECTURE"
+          docker buildx imagetools inspect "$IMAGE@$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+      - name: Read the Node version
+        id: node
+        run: echo "version=$(awk '$1 == "nodejs" { print $2 }' .tool-versions)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.node.outputs.version }}
+      - name: Run the verified digest
+        run: node scripts/test-native-container.mjs "$IMAGE@$DIGEST"
