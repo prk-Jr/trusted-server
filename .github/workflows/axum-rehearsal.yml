@@ -1,0 +1,211 @@
+name: Axum image rehearsal
+# Fork-only rehearsal of release.yml's axum-image job, without its wait on the
+# full release (whose macOS jobs often never get a runner). It publishes the
+# image exactly as release.yml does, verifies it from a fresh runner with the
+# guide's commands, and probes whether the Axum binary rebuilds byte for byte.
+# Not for upstream: the signer here is this file, not release.yml.
+on:
+  push:
+    branches: [axum-rehearsal]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: axum-rehearsal-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  # Same steps as release.yml's axum-image job. Only the image tag differs: a
+  # branch run has no release tag, so each run attempt gets its own tag.
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      name: ${{ steps.image.outputs.name }}
+      digest: ${{ steps.image.outputs.digest }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Build, push and record the image digest
+        id: image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: axum-rehearsal-${{ github.run_id }}-${{ github.run_attempt }}
+          SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/trusted-server-axum"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          if lookup="$(docker buildx imagetools inspect "$image:$RELEASE_TAG" 2>&1)"; then
+            echo "Refusing to overwrite $image:$RELEASE_TAG" >&2
+            exit 1
+          elif ! grep -qF -- "$image:$RELEASE_TAG: not found" <<< "$lookup"; then
+            echo "Cannot check whether $image:$RELEASE_TAG exists: $lookup" >&2
+            exit 1
+          fi
+          docker buildx build \
+            --file Dockerfile \
+            --platform linux/amd64 \
+            --provenance=false --sbom=false \
+            --build-arg "TRUSTED_SERVER__GIT_VERSION=$SOURCE_COMMIT" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$SOURCE_COMMIT" \
+            --label "org.opencontainers.image.version=$RELEASE_TAG" \
+            --label "org.opencontainers.image.description=Trusted Server on Axum $RELEASE_TAG (development status)" \
+            --tag "$image:$RELEASE_TAG" \
+            --metadata-file "$RUNNER_TEMP/image.json" \
+            --push .
+          digest="$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/image.json")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          test "$(docker buildx imagetools inspect "$image:$RELEASE_TAG" --format '{{json .Manifest.Digest}}' | tr -d '"')" = "$digest"
+          echo "name=$image" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+      - name: Attest the image's build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+  # A fresh runner with read-only access does what an operator would: verify
+  # the digest with the guide's command, then run that exact digest.
+  verify:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      COMMIT: ${{ github.sha }}
+      SOURCE_REF: ${{ github.ref }}
+      IMAGE: ${{ needs.publish.outputs.name }}
+      DIGEST: ${{ needs.publish.outputs.digest }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Log in to read the package
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Verify the image as the guide does
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          gh attestation verify "oci://$IMAGE@$DIGEST" --repo "$REPO" \
+            --source-ref "$SOURCE_REF" --source-digest "$COMMIT" --signer-digest "$COMMIT" \
+            --deny-self-hosted-runners --predicate-type https://slsa.dev/provenance/v1 \
+            --signer-workflow "$REPO/.github/workflows/axum-rehearsal.yml"
+          echo "### Verified \`$IMAGE@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Controls that must be refused
+        run: |
+          set -uo pipefail
+          refused() {
+            local label=$1; shift
+            if gh attestation verify "oci://$IMAGE@$DIGEST" --repo "$REPO" \
+              --deny-self-hosted-runners --predicate-type https://slsa.dev/provenance/v1 "$@" >/dev/null 2>&1; then
+              echo "::error::$label was accepted"
+              return 1
+            fi
+            echo "- refused: $label" >> "$GITHUB_STEP_SUMMARY"
+          }
+          status=0
+          refused 'the release.yml signer' --signer-workflow "$REPO/.github/workflows/release.yml" || status=1
+          refused 'another source commit' --signer-workflow "$REPO/.github/workflows/axum-rehearsal.yml" \
+            --source-digest 0000000000000000000000000000000000000000 || status=1
+          refused 'a release tag ref' --signer-workflow "$REPO/.github/workflows/axum-rehearsal.yml" \
+            --source-ref refs/tags/v0.0.0 || status=1
+          exit "$status"
+      - name: Read the Node version
+        id: node
+        run: echo "version=$(awk '$1 == "nodejs" { print $2 }' .tool-versions)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.node.outputs.version }}
+      - name: Run the verified digest
+        run: |
+          set -euo pipefail
+          docker pull "$IMAGE@$DIGEST"
+          node scripts/test-native-container.mjs "$IMAGE@$DIGEST"
+
+  # Two independent builds of the same commit, outside the registry, to see
+  # whether the Axum binary is already reproducible in this Dockerfile.
+  rebuild:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [first, second]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Build the image filesystem and hash the binary
+        env:
+          SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --file Dockerfile \
+            --platform linux/amd64 \
+            --provenance=false --sbom=false \
+            --build-arg "TRUSTED_SERVER__GIT_VERSION=$SOURCE_COMMIT" \
+            --output "type=local,dest=$RUNNER_TEMP/fs" .
+          mkdir -p "$RUNNER_TEMP/out"
+          cp "$RUNNER_TEMP/fs/usr/local/bin/app" "$RUNNER_TEMP/out/app-${{ matrix.copy }}"
+          sha256sum "$RUNNER_TEMP/out/app-${{ matrix.copy }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: axum-${{ matrix.copy }}
+          path: ${{ runner.temp }}/out/
+          retention-days: 7
+
+  # Compares the two rebuilds with the binary inside the published image.
+  compare:
+    needs: [publish, rebuild]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      IMAGE: ${{ needs.publish.outputs.name }}
+      DIGEST: ${{ needs.publish.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: axum-*
+          merge-multiple: true
+          path: builds
+      - name: Compare the three Axum binaries
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          container="$(docker create "$IMAGE@$DIGEST")"
+          docker cp "$container:/usr/local/bin/app" builds/app-published
+          docker rm "$container" >/dev/null
+          {
+            echo '### Axum binary rebuilds'
+            echo '| Build | SHA-256 |'
+            echo '| --- | --- |'
+            for name in published first second; do
+              echo "| $name | \`$(sha256sum "builds/app-$name" | cut -d' ' -f1)\` |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          if cmp -s builds/app-published builds/app-first && cmp -s builds/app-published builds/app-second; then
+            echo 'All three binaries are byte-identical.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'The binaries differ.' >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Axum binaries are not byte-identical"
+            exit 1
+          fi
